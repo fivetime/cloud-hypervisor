@@ -1006,6 +1006,13 @@ impl Vmm {
         )?;
 
         let config = vm_migration_config.vm_config.clone();
+        // The host's MAC address of a tap is this host's, not the source's:
+        // a VMM without CAP_NET_ADMIN cannot set it (Nova Kata, ADR-064).
+        for net in config.lock().unwrap().net.iter_mut().flatten() {
+            if net.tap.is_some() {
+                net.host_mac = None;
+            }
+        }
         self.vm_config = Some(vm_migration_config.vm_config);
         self.console_info = Some(pre_create_console_devices(self).map_err(|e| {
             MigratableError::MigrateReceive(anyhow!("Error creating console devices: {e:?}"))
@@ -2286,7 +2293,7 @@ impl RequestHandler for Vmm {
                 Ok(next_state) => (Response::ok(), next_state),
                 Err(err) => {
                     warn!(
-                        "Migration aborted as migration command {:?} failed: {}",
+                        "Migration aborted as migration command {:?} failed: {:?}",
                         req.command(),
                         err
                     );
