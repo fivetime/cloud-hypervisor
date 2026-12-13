@@ -1,0 +1,58 @@
+name: Repro
+on:
+  push:
+    branches: ['repro/**']
+permissions:
+  contents: read
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build without and with the fix
+        run: |
+          set -eux
+          fix=$(git log --format=%H -1 --grep='block: Sync the disk when pausing')
+          mkdir bin
+          for v in base fixed; do
+            [ $v = base ] && c=$fix^ || c=$fix
+            git worktree add -f --detach ../$v $c
+            (cd ../$v && git log --oneline -1 && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build --locked --release --bin cloud-hypervisor --bin ch-remote --no-default-features --features kvm)
+            cp target/release/cloud-hypervisor bin/ch-$v; cp target/release/ch-remote bin/remote-$v
+          done
+      - name: Guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          gh release download --repo cloud-hypervisor/linux --pattern vmlinux-x86_64 --dir bin
+          mkdir -p root/dev; sudo mknod root/dev/console c 5 1
+          gcc -O2 -Wall -static -o root/init repro/init.c
+          (cd root && find . | cpio -o -H newc) > bin/initrd
+      - name: Migrate
+        run: |
+          set -u
+          uname -r; sysctl vm.dirty_writeback_centisecs vm.dirty_expire_centisecs
+          k="KERNEL=$PWD/bin/vmlinux-x86_64 INITRD=$PWD/bin/initrd"
+          for mode in tcp memfds; do for case in base:off fixed:off base:on; do
+            v=${case%:*} d=${case#*:}
+            for i in $(seq 10); do
+              echo "== $mode $v direct=$d run $i"
+              sudo env $k timeout 60 repro/run.sh bin/ch-$v bin/remote-$v $d $mode logs/$mode-$v-$d-$i >one.txt 2>&1 || true
+              sed 's/^/   /' one.txt; cat one.txt >>out.txt
+              r=$(grep ^RESULT one.txt || echo "NO RESULT"); echo "$mode $v direct=$d: $r" >> tally.txt
+            done
+          done; done
+          echo "== TALLY"; sort tally.txt | uniq -c; ! grep -q "NO RESULT" tally.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-logs
+          path: |
+            logs
+            out.txt
+            tally.txt
