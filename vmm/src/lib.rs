@@ -1910,11 +1910,16 @@ impl Vmm {
             // We might lose an ACK, but this is preferable to an inconsistent
             // source VM or both VMs running. This is a known postcopy tradeoff.
             *vm_moved_to_destination = true;
-            transport::send_request_expect_ok(
-                &mut socket,
-                complete_req,
-                MigratableError::MigrateSend(anyhow!("Error completing migration")),
-            )
+            let refused = transport::send_complete(&mut socket, complete_req)?;
+            if refused {
+                // The destination says that it does not run the VM. With
+                // postcopy it may have taken pages already, so nothing changes.
+                *vm_moved_to_destination = matches!(memory_mode, MigrationMode::Postcopy);
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "Error completing migration"
+                )));
+            }
+            Ok(())
         })?;
 
         let ctx = ctx
@@ -1929,9 +1934,17 @@ impl Vmm {
         );
         debug!("Downtime breakdown: {}", ctx.downtime_ctx);
 
+        // The destination runs the VM. Whatever fails from here on must not make
+        // the source resume its own.
+
         // Stop logging dirty pages
-        if matches!(memory_mode, MigrationMode::Precopy) {
-            vm.stop_dirty_log()?;
+        if matches!(memory_mode, MigrationMode::Precopy)
+            && let Err(e) = vm.stop_dirty_log()
+        {
+            warn!(
+                "Failed stopping dirty log after the migration: {}",
+                flatten_error_chain_to_string(&e)
+            );
         }
 
         // Wait for the serve thread to drain every page
@@ -1948,7 +1961,13 @@ impl Vmm {
         if send_data_migration.preserve_source {
             Ok(())
         } else {
-            vm.notify_completed_migration()
+            if let Err(e) = vm.notify_completed_migration() {
+                warn!(
+                    "Failed to notify VM's components the migration completed: {}",
+                    flatten_error_chain_to_string(&e)
+                );
+            }
+            Ok(())
         }
     }
 
@@ -2164,7 +2183,7 @@ impl Vmm {
             vm_moved_to_destination,
         } = migration_worker_handle.join();
 
-        let mut try_resume_vm_after_failed_migration = |mut vm: Vm| {
+        let mut give_back_vm_after_failed_migration = |mut vm: Vm, resume: bool| {
             if let Err(e) = vm.notify_failed_migration() {
                 warn!(
                     "Failed to notify VM's components the migration was aborted: {}",
@@ -2173,7 +2192,7 @@ impl Vmm {
             }
 
             // A late failure may leave the VM paused.
-            if initial_vm_state == VmState::Running && vm.get_state() == VmState::Paused {
+            if resume && initial_vm_state == VmState::Running && vm.get_state() == VmState::Paused {
                 match vm.resume() {
                     Ok(_) => {
                         info!("Resumed VM successfully after failed migration");
@@ -2218,7 +2237,7 @@ impl Vmm {
             }
             Err(MigratableError::Cancelled) => {
                 warn!("Migration cancelled");
-                try_resume_vm_after_failed_migration(vm);
+                give_back_vm_after_failed_migration(vm, true);
             }
             Err(e) => {
                 error!("Migration failed: {}", flatten_error_chain_to_string(&e));
@@ -2231,8 +2250,15 @@ impl Vmm {
                     self.vm = VmOwnership::None;
                     let mut vm = vm;
                     vm.shutdown();
+                } else if vm_moved_to_destination && !config.preserve_source {
+                    // It was asked to run the VM, and the answer was lost. Two
+                    // of them would write to the same disks.
+                    error!(
+                        "The destination may run the VM: it stays paused here until it is resumed by vm.resume"
+                    );
+                    give_back_vm_after_failed_migration(vm, false);
                 } else {
-                    try_resume_vm_after_failed_migration(vm);
+                    give_back_vm_after_failed_migration(vm, true);
                 }
             }
         }

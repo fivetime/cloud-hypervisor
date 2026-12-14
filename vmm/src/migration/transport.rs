@@ -29,7 +29,9 @@ use vm_memory::{
     Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, ReadVolatile, VolatileMemoryError,
     VolatileSlice, WriteVolatile,
 };
-use vm_migration::protocol::{Command, ConnectionRole, MemoryRangeTable, Request, Response};
+use vm_migration::protocol::{
+    Command, ConnectionRole, MemoryRangeTable, Request, Response, Status,
+};
 use vm_migration::tls::{TlsServerConfig, TlsStream};
 use vm_migration::{MigratableError, Snapshot};
 use vmm_sys_util::eventfd::EventFd;
@@ -1275,6 +1277,18 @@ pub(crate) fn send_request_expect_ok(
     expect_ok_response(socket, error)
 }
 
+/// Ask the destination to take over the VM. Returns whether it refused.
+///
+/// With an error nobody here knows whether it took it: the request may have
+/// arrived, and only the answer got lost.
+pub(crate) fn send_complete(
+    socket: &mut SocketStream,
+    request: Request,
+) -> Result<bool, MigratableError> {
+    request.write_to(socket)?;
+    Ok(Response::read_from(socket)?.status() != Status::Ok)
+}
+
 /// Serialize and send the VM configuration payload.
 pub(crate) fn send_config(
     socket: &mut SocketStream,
@@ -1492,14 +1506,37 @@ pub(crate) fn receive_memory_ranges(
 #[cfg(test)]
 mod tests {
     use std::net::{TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    use vm_migration::protocol::{Command, Request, Response};
     use vm_migration::tls::TlsStream;
 
-    use super::{tcp_address_to_server_name, tls_handshake};
+    use super::{SocketStream, send_complete, tcp_address_to_server_name, tls_handshake};
+
+    #[test]
+    fn a_lost_answer_to_complete_is_not_a_refusal() {
+        // What the destination answers; None: it got the request, and is gone.
+        let ask = |answer: Option<Response>| {
+            let (source, mut destination) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let request = Request::read_from(&mut destination).unwrap();
+                assert_eq!(request.command(), Command::Complete);
+                if let Some(answer) = answer {
+                    answer.write_to(&mut destination).unwrap();
+                }
+            });
+            let result = send_complete(&mut SocketStream::Unix(source), Request::complete());
+            peer.join().unwrap();
+            result
+        };
+        assert!(!ask(Some(Response::ok())).unwrap());
+        assert!(ask(Some(Response::error())).unwrap());
+        ask(None).unwrap_err();
+    }
 
     #[test]
     fn test_tcp_address_to_server_name() {

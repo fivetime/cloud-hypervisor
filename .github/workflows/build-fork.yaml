@@ -32,7 +32,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/src/cargo "$RUST_IMAGE" bash -exc '
             cargo test -p net_util --lib -- --skip tap::
-            cargo test -p virtio-devices --features kvm --lib -- block'
+            cargo test -p virtio-devices --features kvm --lib -- block
+            cargo test -p vmm --features kvm --lib -- migration'
 
       - name: Build
         run: |
