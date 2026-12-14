@@ -974,6 +974,25 @@ impl Block {
         }
     }
 
+    /// Drop what the host has cached of a disk that is not opened with
+    /// O_DIRECT. Best done when nothing is dirty, such as after a pause.
+    fn drop_host_cache(&self) -> io::Result<()> {
+        let fd = self.disk_image.fd().as_raw_fd();
+        // SAFETY: the descriptor is open, F_GETFL only reads its flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_DIRECT != 0 {
+            return Ok(());
+        }
+        // SAFETY: the descriptor is open, and this only advises the kernel.
+        match unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED) } {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(e)),
+        }
+    }
+
     fn wait_for_active_requests(&self) -> result::Result<(), anyhow::Error> {
         const BLOCK_PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
         const BLOCK_PAUSE_FIRST_DRAIN_WARNING: Duration = Duration::from_secs(1);
@@ -1377,6 +1396,13 @@ impl Pausable for Block {
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
+        // Another host may have written to the disk since this one cached it:
+        // the source of a migration, with storage that both use.
+        self.drop_host_cache().map_err(|e| {
+            MigratableError::Resume(
+                anyhow::Error::new(e).context("drop the host's cache of the disk"),
+            )
+        })?;
         self.draining_active_requests.store(false, Ordering::SeqCst);
         self.common.resume()
     }
@@ -1410,6 +1436,7 @@ mod tests {
     use std::fs;
     use std::io::{self, Result as IoResult};
     use std::path::Path;
+    use std::ptr;
     use std::sync::{Mutex, mpsc};
 
     use block::async_io::{AsyncIoCompletion, AsyncIoError, AsyncIoOperation};
@@ -1848,6 +1875,44 @@ mod tests {
         block.pause().unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2);
         block.resume().unwrap();
+    }
+
+    // How many pages of the disk make_block_with_serial() makes are cached.
+    fn cached_pages(path: &Path) -> usize {
+        let file = fs::File::open(path).unwrap();
+        let mut page = [0u8; 1];
+        // SAFETY: a mapping of its own of one page, unmapped again, and
+        // mincore() writes one byte for it.
+        unsafe {
+            let addr = libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            );
+            assert_ne!(addr, libc::MAP_FAILED);
+            assert_eq!(libc::mincore(addr, 4096, page.as_mut_ptr()), 0);
+            libc::munmap(addr, 4096);
+        }
+        usize::from(page[0] & 1)
+    }
+
+    #[test]
+    fn resume_drops_the_host_cache() {
+        use vmm_sys_util::tempdir::TempDir;
+
+        // Not in a tmpfs, which is nothing but cache.
+        let dir = TempDir::new_with_prefix("/var/tmp/ch-drop-cache").unwrap();
+        let mut block = make_block_with_serial(dir.as_path(), None, 1);
+        let path = dir.as_path().join("serial.raw");
+        fs::File::open(&path).unwrap().sync_all().unwrap();
+        block.pause().unwrap();
+        fs::read(&path).unwrap();
+        assert_eq!(cached_pages(&path), 1);
+        block.resume().unwrap();
+        assert_eq!(cached_pages(&path), 0);
     }
 
     #[test]
