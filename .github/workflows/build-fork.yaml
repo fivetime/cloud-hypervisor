@@ -1,0 +1,62 @@
+# Builds the static binaries of this fork with the options release.yaml has for
+# x86_64-unknown-linux-musl. Not an upstream workflow.
+name: Fork build
+
+on:
+  push:
+    branches:
+      - 'fivetime-*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test, build and publish
+    if: github.repository == 'fivetime/cloud-hypervisor'
+    runs-on: self-hosted
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      RUST_IMAGE: docker.io/library/rust:1.89.0-trixie
+    steps:
+      - uses: actions/checkout@v6
+
+      # The tests of what the branch changes.
+      - name: Test
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/src/cargo "$RUST_IMAGE" bash -exc '
+            cargo test -p net_util --lib -- --skip tap::
+            cargo test -p virtio-devices --features kvm --lib -- block'
+
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/src/cargo "$RUST_IMAGE" bash -exc '
+            apt-get -qq update && apt-get -qq install -y --no-install-recommends musl-tools >/dev/null
+            git config --global --add safe.directory /src
+            rustup target add x86_64-unknown-linux-musl
+            target=x86_64-unknown-linux-musl
+            cargo build --all --release --features mshv --target $target
+            mkdir out
+            install -m 0755 -s target/$target/release/cloud-hypervisor out/cloud-hypervisor-static
+            install -m 0755 -s target/$target/release/ch-remote out/ch-remote-static
+            cd out && sha256sum * | tee /tmp/sums && mv /tmp/sums SHA256SUMS
+            ./cloud-hypervisor-static --version'
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME//\//-}-$(git rev-parse --short HEAD)"
+          gh release create "$tag" out/* --target "$GITHUB_SHA" --title "$tag" --latest=false \
+            --notes "Static x86_64 binaries of $GITHUB_REF_NAME at $GITHUB_SHA."
+
+      # The containers write as root.
+      - name: Clean up
+        if: always()
+        run: docker run --rm -v "$PWD:/src" "$RUST_IMAGE" rm -rf /src/cargo /src/target /src/out
