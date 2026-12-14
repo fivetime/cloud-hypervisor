@@ -21,7 +21,7 @@ jobs:
           gh release download v1.37.0 -R kubernetes-sigs/cri-tools -p 'crictl-v1.37.0-linux-amd64.tar.gz' -D /tmp
           sudo tar -C /usr/local/bin -xzf /tmp/crictl-v1.37.0-linux-amd64.tar.gz
           b() { mkdir -p ../$1; go build -tags 'no_btrfs no_devmapper no_zfs' -o ../$1/ ./cmd/containerd ./cmd/containerd-shim-runc-v2; }
-          b base; git apply ../p/vendor-fix.patch; git diff --stat; b fixed
+          mkdir -p cmd/zz && cp ../p/wsclient.go cmd/zz/main.go; mkdir ../base ../fixed; go build -o ../base/wsclient ./cmd/zz; cp ../base/wsclient ../fixed/; b base; git apply ../p/vendor-fix.patch; git diff --stat; b fixed
           which runc
           crictl attach --help | grep -i transport
           cd ..; for v in base fixed; do sudo timeout -k 5 400 bash p/e2e.sh $PWD/$v $v </dev/null; done

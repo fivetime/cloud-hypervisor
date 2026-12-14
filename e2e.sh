@@ -24,15 +24,18 @@ printf '{"metadata":{"name":"p","namespace":"d","uid":"u%s"},"log_directory":"%s
 mkdir -p $W/logs; pod=$($C runp $W/pod.json)
 mk() { printf '{"metadata":{"name":"%s"},"image":{"image":"%s"},"command":["sh","-c","%s"],"stdin":true,"stdin_once":%s,"log_path":"%s.log","linux":{}}' "$1" "$img" "$2" "$3" "$1" > $W/$1.json; id=$($C create $pod $W/$1.json $W/pod.json); $C start $id >/dev/null; echo $id; }
 t=$(mk tick 'while :; do echo tick; sleep 1; done' false)
+WS="$bin/wsclient $S"
+n=$(timeout -s KILL 6 $C attach $t 2>/dev/null </dev/null | grep -c tick); echo "RESULT $label attach no-stdin to a stdin:true container, spdy: $n ticks in 6s"
+n=$($WS attach $t false 6 2>$W/err | grep -c tick); echo "RESULT $label attach no-stdin to a stdin:true container, websocket: $n ticks in 6s ($(cat $W/err))"
+n=$($WS attach $t true 6 2>$W/err | grep -c tick); echo "RESULT $label attach WITH stdin (control), websocket: $n ticks in 6s ($(cat $W/err))"
 for tr in spdy websocket; do
-  n=$(timeout -s KILL 6 $C attach --transport $tr $t 2>$W/err </dev/null | grep -c tick); echo "RESULT $label attach-without-stdin $tr: $n ticks in 6s $(grep -v level=warning $W/err | head -c 200)"
-done
-for tr in spdy websocket; do
-  o=$(mk once-$tr 'cat >/dev/null; echo STDIN-CLOSED; sleep 600' true)
-  timeout -s KILL 4 $C attach --transport $tr $o >/dev/null 2>&1 </dev/null; sleep 1
+  o=$(mk once-$tr 'cat >/dev/null; echo STDIN-CLOSED; sleep 600' true); sleep 1
+  grep -q STDIN-CLOSED $W/logs/once-$tr.log && b=closed || b=open
+  if [ $tr = spdy ]; then timeout -s KILL 4 $C attach $o >/dev/null 2>&1 </dev/null; else $WS attach $o false 4 >/dev/null 2>&1; fi; sleep 1
   grep -q STDIN-CLOSED $W/logs/once-$tr.log && r=closed || r=open
-  echo "RESULT $label stdinOnce container after an attach without stdin, $tr: stdin $r"
+  echo "RESULT $label stdinOnce container, attach no-stdin over $tr: container stdin before=$b after=$r"
 done
-for tr in spdy websocket; do echo "RESULT $label exec without stdin $tr: $(timeout -s KILL 20 $C exec --transport $tr $t head -c 2000000 /dev/zero 2>/dev/null | wc -c) of 2000000 bytes"; done
-for tr in spdy websocket; do echo "RESULT $label exec with stdin $tr: $(echo hi | timeout -s KILL 10 $C exec -i --transport $tr $t head -n1 2>/dev/null | head -c 100)"; done
+echo "RESULT $label exec no-stdin spdy: $(timeout -s KILL 20 $C exec $t head -c 2000000 /dev/zero 2>/dev/null | wc -c) of 2000000 bytes"
+echo "RESULT $label exec no-stdin websocket: $($WS exec $t false 20 head -c 2000000 /dev/zero 2>$W/err | wc -c) of 2000000 bytes"
+echo "RESULT $label exec WITH stdin (control) websocket: $($WS exec $t true 5 head -n1 2>/dev/null)"
 timeout -s KILL 60 $C rmp -af >/dev/null 2>&1; kill $pid; sleep 2; kill -9 $pid 2>/dev/null; tail -3 $W/log | cut -c1-300
