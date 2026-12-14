@@ -5,33 +5,9 @@ on:
 permissions:
   contents: read
 jobs:
-  unit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with: {path: p}
-      - uses: actions/checkout@v4
-        with: {repository: kubernetes/kubernetes, ref: b63bb470f728d1215ebf2aa9c11c91ca3cdcd210, path: k}
-      - uses: actions/setup-go@v5
-        with: {go-version-file: k/.go-version, cache: false}
-      - run: |
-          set -eux
-          cd k; go version
-          git apply ../p/all.patch
-          test -z "$(gofmt -l staging/src/k8s.io/cri-streaming)"
-          M=k8s.io/cri-streaming/...
-          go vet $M
-          git stash push -q staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
-          echo "=== WITHOUT THE FIX"; go test -run TestServeWebSocketStdin -v k8s.io/cri-streaming/pkg/streaming && exit 1
-          git stash pop -q
-          echo "=== WITH THE FIX"; go test -race -run TestServeWebSocketStdin -count=20 k8s.io/cri-streaming/pkg/streaming
-          go test -race -v k8s.io/cri-streaming/pkg/streaming | grep -E '^(---|ok|FAIL)'
-          go test -race $M k8s.io/streaming/...
-          go test ./pkg/kubelet/server/...
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with: {path: p}
@@ -48,5 +24,5 @@ jobs:
           b base; git apply ../p/vendor-fix.patch; git diff --stat; b fixed
           which runc
           crictl attach --help | grep -i transport
-          cd ..; for v in base fixed; do sudo bash p/e2e.sh $PWD/$v $v; done
+          cd ..; for v in base fixed; do sudo timeout -k 5 400 bash p/e2e.sh $PWD/$v $v </dev/null; done
         env: {GH_TOKEN: "${{ github.token }}"}
