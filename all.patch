@@ -1,0 +1,118 @@
+diff --git a/staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go b/staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
+index 3bbeedd..4f77f40 100644
+--- a/staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
++++ b/staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
+@@ -114,12 +114,16 @@ func createWebSocketStreams(req *http.Request, w http.ResponseWriter, opts *Opti
+ 
+ 	ctx := &connectionContext{
+ 		conn:         conn,
+-		stdinStream:  streams[stdinChannel],
+ 		stdoutStream: streams[stdoutChannel],
+ 		stderrStream: streams[stderrChannel],
+ 		tty:          opts.TTY,
+ 		resizeStream: streams[resizeChannel],
+ 	}
++	// An ignored channel reads as EOF, which a runtime takes for the client
++	// closing stdin. Pass no stdin unless it was requested, as SPDY does.
++	if opts.Stdin {
++		ctx.stdinStream = streams[stdinChannel]
++	}
+ 
+ 	switch negotiatedProtocol {
+ 	case v4BinaryWebsocketProtocol, v4Base64WebsocketProtocol:
+diff --git a/staging/src/k8s.io/cri-streaming/pkg/streaming/server_test.go b/staging/src/k8s.io/cri-streaming/pkg/streaming/server_test.go
+index 799b098..b933ad4 100644
+--- a/staging/src/k8s.io/cri-streaming/pkg/streaming/server_test.go
++++ b/staging/src/k8s.io/cri-streaming/pkg/streaming/server_test.go
+@@ -20,12 +20,14 @@ import (
+ 	"context"
+ 	"crypto/tls"
+ 	"encoding/binary"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/gorilla/websocket"
+ 	"github.com/stretchr/testify/assert"
+@@ -267,6 +269,57 @@ func TestServeAttach(t *testing.T) {
+ 	runRemoteCommandTest(t, "attach")
+ }
+ 
++// stdinRecorder reports the stdin that exec and attach are given.
++type stdinRecorder struct {
++	Runtime
++	stdin chan io.Reader
++}
++
++func (r *stdinRecorder) Exec(_ context.Context, _ string, _ []string, stdin io.Reader, _, _ io.WriteCloser, _ bool, _ <-chan remotecommandserver.TerminalSize) error {
++	r.stdin <- stdin
++	return nil
++}
++
++func (r *stdinRecorder) Attach(_ context.Context, _ string, stdin io.Reader, _, _ io.WriteCloser, _ bool, _ <-chan remotecommandserver.TerminalSize) error {
++	r.stdin <- stdin
++	return nil
++}
++
++func TestServeWebSocketStdin(t *testing.T) {
++	for _, command := range []string{"exec", "attach"} {
++		for _, stdin := range []bool{true, false} {
++			t.Run(fmt.Sprintf("%s stdin=%t", command, stdin), func(t *testing.T) {
++				rt := &stdinRecorder{stdin: make(chan io.Reader, 1)}
++				s, testServer := startTestServerWithRuntime(t, rt)
++				defer testServer.Close()
++
++				var streamURL string
++				if command == "exec" {
++					resp, err := s.GetExec(&runtimeapi.ExecRequest{ContainerId: testContainerID, Cmd: []string{"echo"}, Stdin: stdin, Stdout: true})
++					require.NoError(t, err)
++					streamURL = resp.Url
++				} else {
++					resp, err := s.GetAttach(&runtimeapi.AttachRequest{ContainerId: testContainerID, Stdin: stdin, Stdout: true})
++					require.NoError(t, err)
++					streamURL = resp.Url
++				}
++				reqURL, err := url.Parse(streamURL)
++				require.NoError(t, err)
++				wsConn := dialWebSocket(t, reqURL)
++				defer wsConn.Close()
++
++				select {
++				case got := <-rt.stdin:
++					// Compare to nil the way a runtime does.
++					assert.Equal(t, stdin, got != nil, "runtime was given stdin %T", got)
++				case <-time.After(30 * time.Second):
++					t.Fatal("timed out waiting for the runtime to be called")
++				}
++			})
++		}
++	}
++}
++
+ func TestServePortForward(t *testing.T) {
+ 	s, testServer := startTestServer(t)
+ 	defer testServer.Close()
+@@ -338,6 +391,10 @@ func runRemoteCommandTest(t *testing.T, commandType string) {
+ }
+ 
+ func startTestServer(t *testing.T) (Server, *httptest.Server) {
++	return startTestServerWithRuntime(t, newFakeRuntime(t))
++}
++
++func startTestServerWithRuntime(t *testing.T, rt Runtime) (Server, *httptest.Server) {
+ 	var s Server
+ 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		s.ServeHTTP(w, r)
+@@ -352,7 +409,6 @@ func startTestServer(t *testing.T) (Server, *httptest.Server) {
+ 	testURL, err := url.Parse(testServer.URL)
+ 	require.NoError(t, err)
+ 
+-	rt := newFakeRuntime(t)
+ 	config := DefaultConfig
+ 	config.BaseURL = testURL
+ 	s, err = NewServer(config, rt)

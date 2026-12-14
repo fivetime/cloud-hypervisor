@@ -1,0 +1,52 @@
+name: Trial
+on:
+  push:
+    branches: ['trial/**']
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: p}
+      - uses: actions/checkout@v4
+        with: {repository: kubernetes/kubernetes, ref: b63bb470f728d1215ebf2aa9c11c91ca3cdcd210, path: k}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: k/.go-version, cache: false}
+      - run: |
+          set -eux
+          cd k; go version
+          git apply ../p/all.patch
+          test -z "$(gofmt -l staging/src/k8s.io/cri-streaming)"
+          M=k8s.io/cri-streaming/...
+          go vet $M
+          git stash push -q staging/src/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
+          echo "=== WITHOUT THE FIX"; go test -run TestServeWebSocketStdin -v k8s.io/cri-streaming/pkg/streaming && exit 1
+          git stash pop -q
+          echo "=== WITH THE FIX"; go test -race -run TestServeWebSocketStdin -count=20 k8s.io/cri-streaming/pkg/streaming
+          go test -race -v k8s.io/cri-streaming/pkg/streaming | grep -E '^(---|ok|FAIL)'
+          go test -race $M k8s.io/streaming/...
+          go test ./pkg/kubelet/server/...
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: p}
+      - uses: actions/checkout@v4
+        with: {repository: containerd/containerd, ref: main, path: c}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: c/go.mod, cache: false}
+      - run: |
+          set -eux
+          cd c; git log -1 --oneline; uname -r
+          gh release download v1.37.0 -R kubernetes-sigs/cri-tools -p 'crictl-v1.37.0-linux-amd64.tar.gz' -D /tmp
+          sudo tar -C /usr/local/bin -xzf /tmp/crictl-v1.37.0-linux-amd64.tar.gz
+          b() { mkdir -p ../$1; go build -tags 'no_btrfs no_devmapper no_zfs' -o ../$1/ ./cmd/containerd ./cmd/containerd-shim-runc-v2; }
+          b base; git apply ../p/vendor-fix.patch; git diff --stat; b fixed
+          which runc
+          crictl attach --help | grep -i transport
+          cd ..; for v in base fixed; do sudo bash p/e2e.sh $PWD/$v $v; done
+        env: {GH_TOKEN: "${{ github.token }}"}

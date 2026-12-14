@@ -1,0 +1,22 @@
+diff --git a/vendor/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go b/vendor/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
+index 3bbeedd..4f77f40 100644
+--- a/vendor/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
++++ b/vendor/k8s.io/cri-streaming/pkg/streaming/remotecommand/websocket.go
+@@ -114,12 +114,16 @@ func createWebSocketStreams(req *http.Request, w http.ResponseWriter, opts *Opti
+ 
+ 	ctx := &connectionContext{
+ 		conn:         conn,
+-		stdinStream:  streams[stdinChannel],
+ 		stdoutStream: streams[stdoutChannel],
+ 		stderrStream: streams[stderrChannel],
+ 		tty:          opts.TTY,
+ 		resizeStream: streams[resizeChannel],
+ 	}
++	// An ignored channel reads as EOF, which a runtime takes for the client
++	// closing stdin. Pass no stdin unless it was requested, as SPDY does.
++	if opts.Stdin {
++		ctx.stdinStream = streams[stdinChannel]
++	}
+ 
+ 	switch negotiatedProtocol {
+ 	case v4BinaryWebsocketProtocol, v4Base64WebsocketProtocol:

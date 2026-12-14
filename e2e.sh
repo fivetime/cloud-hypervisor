@@ -1,0 +1,36 @@
+#!/bin/bash
+# usage: e2e.sh <containerd bin dir> <label>; runs an isolated containerd and attaches without stdin
+set -uo pipefail
+bin=$1 label=$2; W=$(mktemp -d /mnt/e2e.XXXX); S=$W/containerd.sock
+export PATH=$bin:$PATH
+containerd config default > $W/full.toml
+cat > $W/config.toml <<C
+version = 3
+root = "$W/root"
+state = "$W/state"
+[grpc]
+  address = "$S"
+[ttrpc]
+  address = "$S.ttrpc"
+C
+containerd -c $W/config.toml >$W/log 2>&1 & pid=$!
+C="crictl --timeout 60s -r unix://$S -i unix://$S"
+for i in $(seq 60); do $C version >/dev/null 2>&1 && break; sleep 1; done
+$C version | grep -i version; $C pull docker.io/library/busybox:latest >/dev/null || $C pull mirror.gcr.io/library/busybox:latest
+img=$($C images -q | head -1)
+printf '{"metadata":{"name":"p","namespace":"d","uid":"u%s"},"log_directory":"%s/logs","linux":{"security_context":{"namespace_options":{"network":2}}}}' "$label" $W > $W/pod.json
+mkdir -p $W/logs; pod=$($C runp $W/pod.json)
+mk() { printf '{"metadata":{"name":"%s"},"image":{"image":"%s"},"command":["sh","-c","%s"],"stdin":true,"stdin_once":%s,"log_path":"%s.log","linux":{}}' "$1" "$img" "$2" "$3" "$1" > $W/$1.json; id=$($C create $pod $W/$1.json $W/pod.json); $C start $id >/dev/null; echo $id; }
+t=$(mk tick 'while :; do echo tick; sleep 1; done' false)
+for tr in spdy websocket; do
+  n=$(timeout 6 $C attach --transport $tr $t 2>$W/err </dev/null | grep -c tick); echo "RESULT $label attach-without-stdin $tr: $n ticks in 6s $(head -c 200 $W/err)"
+done
+for tr in spdy websocket; do
+  o=$(mk once-$tr 'cat >/dev/null; echo STDIN-CLOSED; sleep 600' true)
+  timeout 4 $C attach --transport $tr $o >/dev/null 2>&1 </dev/null; sleep 1
+  grep -q STDIN-CLOSED $W/logs/once-$tr.log && r=closed || r=open
+  echo "RESULT $label stdinOnce container after an attach without stdin, $tr: stdin $r"
+done
+for tr in spdy websocket; do echo "RESULT $label exec without stdin $tr: $($C exec --transport $tr $t head -c 2000000 /dev/zero 2>/dev/null | wc -c) of 2000000 bytes"; done
+for tr in spdy websocket; do echo "RESULT $label exec with stdin $tr: $(echo hi | timeout 10 $C exec -i --transport $tr $t head -n1 2>&1 | head -c 100)"; done
+$C rmp -af >/dev/null 2>&1; kill $pid; wait $pid 2>/dev/null; tail -3 $W/log | cut -c1-300
